@@ -1,0 +1,158 @@
+// CSC336 Assignment 3 - LibraryApp CI/CD pipeline
+// GitHub push -> webhook -> lint -> build -> containerized deployment -> Selenium tests -> email
+pipeline {
+    agent any
+
+    triggers {
+        githubPush()
+    }
+
+    options {
+        skipDefaultCheckout(true)       // the code is fetched explicitly in Stage 1
+        disableConcurrentBuilds()
+        timestamps()
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+    }
+
+    environment {
+        EMAIL_TO             = 'amtulmomin11@gmail.com'    // <-- who receives the notification
+        SERVICES             = 'catalog-service borrow-service frontend'
+        IMAGE_TAG            = 'a3'                     // used by docker-compose.yml
+        COMPOSE_PROJECT_NAME = 'libraryapp-a3'
+        FRONTEND_PORT        = '5000'                   // the app's public port
+        TEST_IMAGE           = 'libraryapp-selenium-tests:a3'
+        REPORT               = 'functional-tests/reports/report.xml'
+    }
+
+    stages {
+
+        stage('Stage 1: Code Linting') {
+            steps {
+                // remove reports left by the previous build, so an old one is never emailed
+                sh 'rm -rf reports functional-tests/reports functional-tests/screenshots'
+                checkout scm
+                sh '''
+                    mkdir -p reports functional-tests/reports functional-tests/screenshots
+                    git log -1 --oneline
+                '''
+                script {
+                    docker.image('python:3.12-slim').inside {
+                        sh '''
+                            set -e
+                            python -m venv .venv-lint
+                            . .venv-lint/bin/activate
+                            pip install --quiet --no-cache-dir flake8==7.1.1
+                            STATUS=0
+                            flake8 --count --tee --output-file=reports/lint-report.txt $SERVICES functional-tests || STATUS=$?
+                            if [ "$STATUS" -eq 0 ]; then
+                                echo "flake8: no issues found in $SERVICES functional-tests" | tee -a reports/lint-report.txt
+                            fi
+                            exit $STATUS
+                        '''
+                    }
+                }
+            }
+            post {
+                always { archiveArtifacts artifacts: 'reports/lint-report.txt', allowEmptyArchive: true }
+            }
+        }
+
+        stage('Stage 2: Code Build') {
+            steps {
+                script {
+                    docker.image('python:3.12-slim').inside {
+                        sh '''
+                            set -e
+                            for s in $SERVICES; do
+                                echo "=== Building $s ==="
+                                python -m venv .venv-$s
+                                . .venv-$s/bin/activate
+                                pip install --quiet --no-cache-dir -r $s/requirements.txt
+                                python -m compileall -q $s
+                                # importing the app catches missing packages early
+                                (cd $s && DATABASE_URL=sqlite:////tmp/build-$s.db python -c "import app; print('$s: build OK')")
+                                deactivate
+                            done
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Stage 3: Containerized Deployment') {
+            steps {
+                script {
+                    for (s in env.SERVICES.split(' ')) {
+                        docker.build("local/libraryapp-${s}:${env.IMAGE_TAG}", s)
+                    }
+                }
+                sh '''
+                    set -e
+                    docker compose down -v --remove-orphans     # replace the previous deployment
+                    docker compose up -d --no-build --wait --wait-timeout 180
+                    docker compose ps
+
+                    echo "--- Is the app reachable on port $FRONTEND_PORT? ---"
+                    curl -fsS --retry 10 --retry-delay 3 --retry-all-errors -o page.html http://localhost:$FRONTEND_PORT/
+                    # the book list is read from PostgreSQL, so seeing a book proves the app reaches its database
+                    grep -q "Clean Code" page.html
+                    echo "App is up and is reading books from the database."
+                    docker compose exec -T postgres psql -U library -d library -c "SELECT id, title, copies FROM books ORDER BY id;"
+                    docker image prune -f
+                '''
+            }
+        }
+
+        stage('Stage 4: Containerized Selenium Testing') {
+            steps {
+                script {
+                    docker.build(env.TEST_IMAGE, '-f functional-tests/Dockerfile.assignment3 functional-tests')
+                }
+                sh '''
+                    docker run --rm --shm-size=1g \
+                        --network ${COMPOSE_PROJECT_NAME}_default \
+                        --user "$(id -u):$(id -g)" \
+                        -e BASE_URL=http://frontend:5000 \
+                        -v "$WORKSPACE/functional-tests/reports:/tests/reports" \
+                        -v "$WORKSPACE/functional-tests/screenshots:/tests/screenshots" \
+                        $TEST_IMAGE
+                '''
+            }
+            post {
+                always {
+                    junit testResults: env.REPORT, allowEmptyResults: true
+                    archiveArtifacts artifacts: 'functional-tests/reports/report.xml, functional-tests/screenshots/*.png',
+                                     allowEmptyArchive: true
+                }
+            }
+        }
+    }
+
+    // Stage 5: Email Notification. "always" runs after successful and failed builds.
+    post {
+        always {
+            script {
+                // If an earlier stage failed, Selenium never ran. Attach a report that says so.
+                if (!fileExists(env.REPORT)) {
+                    writeFile file: env.REPORT, text: '''<?xml version="1.0" encoding="utf-8"?>
+<testsuites><testsuite name="selenium" tests="1" failures="0" errors="0" skipped="1">
+<testcase classname="selenium" name="not_run"><skipped message="An earlier pipeline stage failed, so the Selenium tests did not run"/></testcase>
+</testsuite></testsuites>
+'''
+                }
+                def result = currentBuild.currentResult
+                emailext(
+                    to: env.EMAIL_TO,
+                    subject: "Jenkins: ${env.JOB_NAME} #${env.BUILD_NUMBER} - ${result}",
+                    mimeType: 'text/html',
+                    body: """<h3>LibraryApp CI/CD pipeline</h3>
+<p><b>Build number:</b> ${env.BUILD_NUMBER}<br>
+<b>Status:</b> ${result}<br>
+<b>Build URL:</b> <a href="${env.BUILD_URL}">${env.BUILD_URL}</a></p>
+<p>The Selenium test report (report.xml, JUnit format) is attached.</p>""",
+                    attachmentsPattern: env.REPORT
+                )
+            }
+        }
+    }
+}

@@ -1,0 +1,13 @@
+# Selenium test image for Assignment 3.
+# Holds everything the tests need: Python, pytest, Selenium, Chromium and its driver.
+FROM python:3.12-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends chromium chromium-driver \
+    && rm -rf /var/lib/apt/lists/*
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp \
+    SELENIUM_URL=local CHROME_BIN=/usr/bin/chromium CHROMEDRIVER=/usr/bin/chromedriver
+WORKDIR /tests
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY conftest.py test_ui.py ./
+CMD ["pytest", "-v", "-p", "no:cacheprovider", "--junitxml=reports/report.xml"]
